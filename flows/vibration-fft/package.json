@@ -1,7 +1,7 @@
 {
   "name": "vibration-fft",
   "version": "0.0.1",
-  "description": "Vibration monitoring for variable-speed fans: FFT and STFT on accelerometer frames, feature measurements, spectrum events and run-up captures",
+  "description": "Vibration monitoring for variable-speed fans: FFT and STFT on accelerometer frames, feature measurements, spectrum events and run-up recordings",
   "source": "src/main.ts",
   "module": "lib/main.js",
   "type": "module",

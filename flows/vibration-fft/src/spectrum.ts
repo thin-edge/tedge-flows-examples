@@ -59,7 +59,9 @@ export function velocitySpectrum(
   fft(re, im, t);
   const scale = (2 * Math.SQRT2) / n; // single-sided RMS, Hann coherent gain 0.5
   const velocity = new Float64Array(half + 1);
-  for (let k = 1; k <= half; k++) {
+  // The Nyquist bin (k = n/2) has no mirror image and would need a factor of 1, not 2. It lies above every
+  // band the flow uses, so it stays 0.
+  for (let k = 1; k < half; k++) {
     const f = k * df;
     if (f < integrateMinHz) continue;
     const amplitude = Math.sqrt(re[k] * re[k] + im[k] * im[k]) * scale;
@@ -113,8 +115,14 @@ export function estimateSpeed(
   for (let k = k1; k <= k2; k++) if (v[k] > v[kp]) kp = k;
   const sorted = Array.from(v.subarray(k1, k2 + 1)).sort((a, b) => a - b);
   const median = sorted[sorted.length >> 1];
-  const narrow = (k: number) =>
-    v[k] >= 5 * Math.max(v[k - 4] || 0, v[k + 4] || 0);
+  // Compare with the spectrum 4 bins away. Below integrate_min_hz the spectrum is 0, so near the lower end
+  // of the search range the lower reference moves up to the first bin with a value, at least 3 bins away.
+  const kFirst = Math.max(1, Math.ceil(cfg.integrate_min_hz / df));
+  const narrow = (k: number) => {
+    const low = Math.max(k - 4, kFirst);
+    const lower = low <= k - 3 ? v[low] || 0 : 0;
+    return v[k] >= 5 * Math.max(lower, v[k + 4] || 0);
+  };
   if (!(v[kp] > 8 * median) || !narrow(kp)) return null;
   // Parabolic interpolation of the log amplitudes around the peak bin
   const a = Math.log(v[kp - 1] || 1e-12);

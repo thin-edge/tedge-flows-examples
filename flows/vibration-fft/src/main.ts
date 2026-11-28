@@ -12,7 +12,7 @@ import { Analysis, AnalysisConfig, analyze, rmsAverage } from "./spectrum";
  *   te/device/<device>///a/vibration_imbalance  alarm when the 1x amplitude exceeds limit_order_1x
  *   te/device/<device>///e/vibration_spectrum   spectrum snapshot (event JSON)
  *   te/device/<device>///e/vibration_baseline   baseline spectrum after a teach-in
- *   vibration/capture/<device>                  run-up capture (STFT frames) for upload as an event attachment
+ *   te/device/<device>///e/vibration_runup      run-up recording: summary, speed and 1x track, spectrogram
  */
 
 export interface Config extends AnalysisConfig {
@@ -34,6 +34,8 @@ export interface Config extends AnalysisConfig {
   measure_every: number;
   /** Speed increase that starts a run-up capture */
   runup_rate_hz_per_s: number;
+  /** Smallest speed rise (max - min of the detected speeds) that counts as a run-up */
+  runup_min_rise_hz: number;
   /** Windows the speed must stay within stable_tolerance_hz to end a capture */
   stable_windows: number;
   stable_tolerance_hz: number;
@@ -64,6 +66,7 @@ export const DEFAULTS: Config = {
   snapshot_every: 1800,
   measure_every: 20,
   runup_rate_hz_per_s: 0.3,
+  runup_min_rise_hz: 2,
   stable_windows: 10,
   stable_tolerance_hz: 0.2,
   pretrigger_windows: 16,
@@ -140,11 +143,12 @@ function deviceState(device: string): DeviceState {
   return s;
 }
 
+/** Drops the spectra and features collected so far, so that windows from before a run-up or a gap do not
+ *  mix with later ones. The snapshot interval keeps running. */
 function resetAverages(s: DeviceState): void {
   s.acc = [];
   s.sinceMeasure = 0;
   s.avg = [];
-  s.sinceSnapshot = 0;
 }
 
 /** Running: the last four speed readings exist and agree within 1 Hz (stray lines on a stopped fan do not) */
@@ -164,34 +168,77 @@ export function isStable(speeds: (number | null)[], cfg: Config): boolean {
   return Math.max(...values) - Math.min(...values) < cfg.stable_tolerance_hz;
 }
 
-/** Run-up: two consistent readings and a speed increase faster than runup_rate_hz_per_s */
+/**
+ * Run-up: two consistent readings and a speed increase faster than runup_rate_hz_per_s. The reference is
+ * the median of the 8 readings that end four windows back, with missing readings counted as 0 Hz. A fan
+ * that was mostly stopped therefore counts as a start, however slowly it speeds up, while single missing
+ * readings of a running fan (a weak line, a burst) do not.
+ */
 export function isRunUp(
   speeds: (number | null)[],
   fs: number,
   cfg: Config,
 ): boolean {
   const lag = 4;
-  const current = speeds[speeds.length - 1];
-  const before = speeds[speeds.length - 2];
-  if (!current || !before || speeds.length <= lag) return false;
+  const span = 8;
+  const n = speeds.length;
+  const current = speeds[n - 1];
+  const before = speeds[n - 2];
+  if (!current || !before || n <= lag) return false;
   if (Math.abs(current - before) > 2) return false;
-  const previous = speeds[speeds.length - 1 - lag] || 0;
+  const last = n - 1 - lag;
+  const first = Math.max(0, last - span + 1);
+  const reference = speeds
+    .slice(first, last + 1)
+    .map((v) => v ?? 0)
+    .sort((a, b) => a - b);
+  const median = reference[reference.length >> 1];
+  const windows = n - 1 - (first + last) / 2;
   return (
-    (current - previous) / ((lag * cfg.hop) / fs) > cfg.runup_rate_hz_per_s
+    (current - median) / ((windows * cfg.hop) / fs) > cfg.runup_rate_hz_per_s
   );
 }
 
-/** Drop speed readings without a neighbor within 1.5 Hz: stray lines, not the running speed */
+/**
+ * Half-power band of a resonance: the speeds at which the 1x amplitude crosses 1/√2 of its peak on both
+ * sides, interpolated between windows. Null when the amplitude does not drop below that level on both
+ * sides within the recording.
+ */
+export function halfPowerBand(
+  valid: { speed: number; o1: number }[],
+  ip: number,
+): [number, number] | null {
+  const level = valid[ip].o1 / Math.SQRT2;
+  let lo = ip;
+  while (lo > 0 && valid[lo - 1].o1 >= level) lo--;
+  let hi = ip;
+  while (hi < valid.length - 1 && valid[hi + 1].o1 >= level) hi++;
+  if (lo === 0 || hi === valid.length - 1) return null;
+  const cross = (
+    below: { speed: number; o1: number },
+    above: { speed: number; o1: number },
+  ) =>
+    below.speed +
+    ((level - below.o1) / (above.o1 - below.o1)) * (above.speed - below.speed);
+  return [cross(valid[lo - 1], valid[lo]), cross(valid[hi + 1], valid[hi])];
+}
+
+/**
+ * Drop speed readings that fit neither neighbor: stray lines, not the running speed. A reading stays if it
+ * lies within 1.5 Hz of a neighbor or within 1.5 Hz of the midpoint of both neighbors, so readings on a fast
+ * ramp (more than 1.5 Hz per window) stay while single spikes go.
+ */
 function cleanSpeeds(frames: Frame[]): void {
-  const close = (a: number | null, b: number | null) =>
-    a !== null && b !== null && Math.abs(a - b) <= 1.5;
   const speeds = frames.map((f) => f.speed);
   frames.forEach((f, i) => {
-    if (
-      f.speed !== null &&
-      !close(f.speed, speeds[i - 1] ?? null) &&
-      !close(f.speed, speeds[i + 1] ?? null)
-    ) {
+    const s = f.speed;
+    if (s === null) return;
+    const prev = speeds[i - 1] ?? null;
+    const next = speeds[i + 1] ?? null;
+    const near = (v: number | null) => v !== null && Math.abs(s - v) <= 1.5;
+    const onRamp =
+      prev !== null && next !== null && Math.abs(s - (prev + next) / 2) <= 1.5;
+    if (!near(prev) && !near(next) && !onRamp) {
       f.speed = null;
       f.o1 = 0;
     }
@@ -203,6 +250,7 @@ function spectrumEvent(
   type: string,
   text: string,
   amplitudes: Float64Array,
+  averages: number,
   r: Analysis,
   t: number,
   fs: number,
@@ -224,7 +272,7 @@ function spectrumEvent(
         fs,
         n: cfg.n,
         window: "hann",
-        averages: cfg.averages,
+        averages,
         speed_hz: round3(speed),
         blades: cfg.blades,
         velocity_rms: round3(r.velocity_rms),
@@ -282,9 +330,10 @@ function measurementMessages(
   ];
   if (cfg.limit_order_1x > 0) {
     const key = `alarm/${device}`;
-    const active = context.script.get(key) ?? false;
+    // true or false once known; unknown after a mapper restart, when a retained alarm may still be active
+    const state = context.script.get(key);
     const topic = `te/device/${device}///a/vibration_imbalance`;
-    if (!active && order1x > cfg.limit_order_1x) {
+    if (state !== true && order1x > cfg.limit_order_1x) {
       context.script.set(key, true);
       out.push({
         time: new Date(t),
@@ -296,7 +345,7 @@ function measurementMessages(
           text: `1x vibration is ${round3(order1x)} mm/s, above the ${cfg.limit_order_1x} mm/s limit (likely imbalance)`,
         }),
       });
-    } else if (active && order1x < 0.9 * cfg.limit_order_1x) {
+    } else if (state !== false && order1x < 0.9 * cfg.limit_order_1x) {
       context.script.set(key, false);
       out.push({
         time: new Date(t),
@@ -309,26 +358,92 @@ function measurementMessages(
   return out;
 }
 
-function captureMessage(
+/** Reference for the spectrogram levels of the run-up event, in mm/s */
+const DB_REF = 0.01;
+
+/**
+ * Compact spectrogram for the run-up event: pairs of windows averaged (1 s steps at the defaults),
+ * pairs of bins combined (2 Hz steps), and levels in whole dB re 0.01 mm/s, clamped at 0 dB. A run-up
+ * of 30 s then fits in one MQTT message to Cumulocity.
+ */
+function spectrogram(frames: Frame[], df: number) {
+  const t0 = frames[0].t;
+  const t: number[] = [];
+  const speed_hz: (number | null)[] = [];
+  const levels: number[][] = [];
+  for (let i = 0; i < frames.length; i += 2) {
+    const group = frames.slice(i, i + 2);
+    const bins = Math.ceil(group[0].amps.length / 2);
+    const column: number[] = [];
+    for (let k = 0; k < bins; k++) {
+      let power = 0;
+      for (const f of group) {
+        const a = f.amps[2 * k] ?? 0;
+        const b = f.amps[2 * k + 1] ?? 0;
+        power += a * a + b * b; // the power of the two bins that form one wider bin adds up
+      }
+      const amplitude = Math.sqrt(power / group.length);
+      const db = 20 * Math.log10(Math.max(amplitude, 1e-6) / DB_REF);
+      column.push(Math.max(0, Math.round(db)));
+    }
+    const known = group
+      .map((f) => f.speed)
+      .filter((v): v is number => v !== null);
+    t.push(
+      round3(
+        (group.reduce((sum, f) => sum + f.t, 0) / group.length - t0) / 1000,
+      ),
+    );
+    speed_hz.push(
+      known.length
+        ? round3(known.reduce((sum, v) => sum + v, 0) / known.length)
+        : null,
+    );
+    levels.push(column);
+  }
+  return {
+    quantity: "velocity",
+    unit: "dB re 0.01 mm/s",
+    scaling: "rms",
+    f0: 0.5 * df,
+    df: 2 * df,
+    t,
+    speed_hz,
+    levels,
+  };
+}
+
+function runupEvent(
   device: string,
   capture: { frames: Frame[] },
   df: number,
-  fs: number,
   cfg: Config,
 ): Message | null {
   const frames = capture.frames;
   cleanSpeeds(frames);
   const valid = frames.filter((f) => f.speed) as (Frame & { speed: number })[];
   if (valid.length < 10) return null; // too short to be a run-up
-  let peak: (Frame & { speed: number }) | null = null;
-  for (const f of valid) if (!peak || f.o1 > peak.o1) peak = f;
   const speeds = valid.map((f) => f.speed);
+  if (Math.max(...speeds) - Math.min(...speeds) < cfg.runup_min_rise_hz) {
+    return null; // the speed hardly changed: a stray trigger, not a run-up
+  }
+  let ip = 0;
+  valid.forEach((f, i) => {
+    if (f.o1 > valid[ip].o1) ip = i;
+  });
+  const peak = valid[ip];
   const finalSpeed = valid[valid.length - 1].speed;
-  const fromStandstill = frames[0].speed === null;
+  // Standstill before the recording: no reading at its start, and the first one close to the lowest speed found
+  const fromStandstill =
+    frames[0].speed === null && valid[0].speed <= 2 * cfg.speed_min_hz;
   const minRpm = fromStandstill ? 0 : Math.round(Math.min(...speeds) * 60);
   const maxRpm = Math.round(Math.max(...speeds) * 60);
-  const passThrough = peak !== null && peak.speed < 0.95 * finalSpeed;
-  const resonanceRpm = passThrough && peak ? Math.round(peak.speed * 60) : null;
+  // A resonance is a peak of the 1x amplitude that the fan passes through: below 95% of the final speed, and
+  // falling to 1/√2 of the peak on both sides within the recording. A peak at the edge of the detected
+  // speeds (the start of a fast ramp was missed) or close to the operating point does not count.
+  const passThrough = peak.speed < 0.95 * finalSpeed;
+  const band = passThrough ? halfPowerBand(valid, ip) : null;
+  const resonanceRpm = band ? Math.round(peak.speed * 60) : null;
   const started = new Date(frames[0].t).toISOString();
   const runup = {
     started,
@@ -337,41 +452,29 @@ function captureMessage(
     speed_min_rpm: minRpm,
     speed_max_rpm: maxRpm,
     resonance_rpm: resonanceRpm,
-    resonance_order_1x: passThrough && peak ? round3(peak.o1) : null,
-    skip_band_rpm:
-      resonanceRpm !== null
-        ? [Math.round(resonanceRpm * 0.95), Math.round(resonanceRpm * 1.05)]
-        : null,
-    attachment_format: "vibration-runup-v1",
+    resonance_order_1x: band ? round3(peak.o1) : null,
+    skip_band_rpm: band
+      ? [Math.round(band[0] * 60), Math.round(band[1] * 60)]
+      : null,
   };
-  const content = {
-    format: "vibration-runup-v1",
-    quantity: "velocity",
-    unit: "mm/s",
-    scaling: "rms",
-    fs,
-    n: cfg.n,
-    hop: cfg.hop,
-    window: "hann",
-    f0: 0,
-    df,
-    max_hz: cfg.capture_max_hz,
-    t0: started,
+  // Speed and 1x amplitude of every window, for the resonance curve
+  const tracking = {
     t: frames.map((f) => round3((f.t - frames[0].t) / 1000)),
     speed_hz: frames.map((f) => (f.speed ? round3(f.speed) : null)),
     order_1x: frames.map((f) => round3(f.o1)),
-    amplitudes: frames.map((f) => f.amps),
   };
   const text =
     `Run-up from ${fmtInt(minRpm)} to ${fmtInt(maxRpm)} rpm` +
     (resonanceRpm !== null ? `, resonance at ${fmtInt(resonanceRpm)} rpm` : "");
   return {
     time: new Date(frames[frames.length - 1].t),
-    topic: `vibration/capture/${device}`,
+    topic: `te/device/${device}///e/vibration_runup`,
     payload: JSON.stringify({
-      device,
-      event: { type: "vibration_runup", time: started, text, runup },
-      attachment: { name: "runup.json", type: "application/json", content },
+      text,
+      time: started,
+      runup,
+      tracking,
+      spectrogram: spectrogram(frames, df),
     }),
   };
 }
@@ -412,8 +515,8 @@ function processWindow(
       stopped ||
       s.capture.frames.length >= cfg.max_capture_windows
     ) {
-      const message = captureMessage(device, s.capture, r.df, fs, cfg);
-      if (message) out.push(message);
+      const event = runupEvent(device, s.capture, r.df, cfg);
+      if (event) out.push(event);
       s.capture = null;
       s.history = [];
       resetAverages(s);
@@ -459,6 +562,7 @@ function processWindow(
         "vibration_spectrum",
         "Vibration spectrum",
         rmsAverage(s.avg),
+        s.avg.length,
         r,
         t,
         fs,
@@ -477,6 +581,7 @@ function processWindow(
           "vibration_baseline",
           "Vibration baseline (teach-in)",
           rmsAverage(s.teach.spectra),
+          s.teach.spectra.length,
           r,
           t,
           fs,

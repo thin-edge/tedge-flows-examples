@@ -101,11 +101,13 @@ function run(messages: tedge.Message[], context: flow.FlowContext) {
 
 const healthy = { v1: 0.9, v2: 0.5, bpf: 1.0 };
 const imbalance = { v1: 2.8, v2: 0.7, bpf: 1.1, bpfo: 0.35 };
-const runUp = (t: number) => {
+/** Start from standstill at t = 3 s, smooth ramp to full speed in the given time */
+const ramp = (seconds: number) => (t: number) => {
   if (t < 3) return 0;
-  const u = Math.min(1, (t - 3) / 30);
+  const u = Math.min(1, (t - 3) / seconds);
   return F1 * u * u * (3 - 2 * u);
 };
+const runUp = ramp(30);
 
 /** Acceleration sine of the given velocity (mm/s RMS) at frequency f */
 function sine(f: number, velocity: number, n = 4096): number[] {
@@ -254,7 +256,81 @@ describe("flow", () => {
     expect(spectrum.amplitudes).toHaveLength(1001);
     expect(spectrum.df).toBe(1);
     expect(spectrum.markers.bpf).toBeCloseTo(BLADES * F1, 0);
-    expect(output.some((m) => m.topic.includes("/a/"))).toBe(false);
+    // No alarm is raised (the only alarm message is the clear after a start, see below)
+    expect(
+      output.some((m) => m.topic.includes("/a/") && m.payload !== ""),
+    ).toBe(false);
+  });
+
+  test("clears a possibly stale alarm on the first measurement after a mapper restart", () => {
+    // A fresh context holds no alarm state, as after a restart of the mapper
+    const output = run(
+      frames("fan-restart", "2026-01-01T00:00:00Z", {
+        seconds: 24,
+        speed: () => F1,
+        ...healthy,
+      }),
+      tedge.createContext({}),
+    );
+    const alarms = output.filter(
+      (m) => m.topic === "te/device/fan-restart///a/vibration_imbalance",
+    );
+    expect(alarms).toHaveLength(1);
+    expect(alarms[0].payload).toBe("");
+    expect(alarms[0].mqtt).toEqual({ retain: true, qos: 1 });
+  });
+
+  test("a run-up starts from a rising speed, not from a missing reading", () => {
+    const cfg = flow.settings(tedge.createContext({}));
+    // A missing reading while the fan runs at a steady speed
+    expect(
+      flow.isRunUp([24.6, 24.6, null, 24.6, 24.6, 24.6, 24.6], FS, cfg),
+    ).toBe(false);
+    // A start from standstill
+    expect(
+      flow.isRunUp([null, null, null, null, null, 6.1, 6.4], FS, cfg),
+    ).toBe(true);
+    // A speed increase of 0.8 Hz per second while running
+    expect(flow.isRunUp([20, 20, 20.4, 20.8, 21.2, 21.6, 22], FS, cfg)).toBe(
+      true,
+    );
+  });
+
+  test("a fan at part load close to the resonance produces spectra and no run-up events", () => {
+    // At 20 Hz the 1x line of the healthy fan is weak, and the resonance hump at 15.8 Hz is close:
+    // some windows find no speed, which must not count as a start
+    const output = run(
+      frames("fan-partload", "2026-01-01T00:00:00Z", {
+        seconds: 120,
+        speed: () => 20,
+        ...healthy,
+      }),
+      tedge.createContext({ snapshot_every: 20 }),
+    );
+    expect(output.some((m) => m.topic.endsWith("/e/vibration_runup"))).toBe(
+      false,
+    );
+    expect(
+      output.filter((m) => m.topic.endsWith("/e/vibration_spectrum")).length,
+    ).toBeGreaterThan(5);
+  });
+
+  test("a small speed step produces no run-up event", () => {
+    const output = run(
+      frames("fan-step", "2026-01-01T00:00:00Z", {
+        seconds: 45,
+        speed: (t) => (t < 20 ? 23.2 : 24.7),
+        ...imbalance,
+      }),
+      tedge.createContext({}),
+    );
+    expect(output.some((m) => m.topic.endsWith("/e/vibration_runup"))).toBe(
+      false,
+    );
+    const measurements = output.filter(
+      (m) => m.topic === "te/device/fan-step///m/vibration",
+    );
+    expect(measurements.length).toBeGreaterThan(2);
   });
 
   test("raises the imbalance alarm above the limit and clears it below 90% of the limit", () => {
@@ -288,7 +364,7 @@ describe("flow", () => {
     );
     expect(cleared).toBeDefined();
     expect(cleared!.payload).toBe("");
-    expect(second.some((m) => m.topic.startsWith("vibration/capture/"))).toBe(
+    expect(second.some((m) => m.topic.endsWith("/e/vibration_runup"))).toBe(
       false,
     );
   });
@@ -313,12 +389,13 @@ describe("flow", () => {
       (m) => m.topic === "te/device/fan-teach///e/vibration_baseline",
     );
     expect(baseline).toHaveLength(1);
+    // The baseline averages the spectra of the requested 8 windows
     expect(tedge.decodeJsonPayload(baseline[0].payload).spectrum.averages).toBe(
-      4,
+      8,
     );
   });
 
-  test("a run-up through a resonance produces one capture with the resonance speed", () => {
+  test("a run-up through a resonance produces one run-up event with the resonance speed", () => {
     const context = tedge.createContext({});
     const output = run(
       frames("fan-runup", "2026-01-01T00:00:00Z", {
@@ -329,25 +406,76 @@ describe("flow", () => {
       }),
       context,
     );
-    const captures = output.filter(
-      (m) => m.topic === "vibration/capture/fan-runup",
+    const events = output.filter(
+      (m) => m.topic === "te/device/fan-runup///e/vibration_runup",
     );
-    expect(captures).toHaveLength(1);
-    const { event, attachment } = tedge.decodeJsonPayload(captures[0].payload);
-    expect(event.type).toBe("vibration_runup");
-    expect(event.runup.speed_min_rpm).toBe(0);
-    expect(event.runup.speed_max_rpm).toBeGreaterThan(1460);
-    expect(event.runup.resonance_rpm).toBeGreaterThan(FN * 60 * 0.97);
-    expect(event.runup.resonance_rpm).toBeLessThan(FN * 60 * 1.03);
-    expect(event.runup.skip_band_rpm).toEqual([
-      Math.round(event.runup.resonance_rpm * 0.95),
-      Math.round(event.runup.resonance_rpm * 1.05),
-    ]);
-    expect(attachment.content.format).toBe("vibration-runup-v1");
-    expect(attachment.content.amplitudes).toHaveLength(
-      attachment.content.t.length,
+    expect(events).toHaveLength(1);
+    // Fits one MQTT message to Cumulocity (c8y.mapper.mqtt.max_payload_size)
+    expect((events[0].payload as string).length).toBeLessThan(16184);
+    const { text, runup, tracking, spectrogram } = tedge.decodeJsonPayload(
+      events[0].payload,
     );
-    expect(attachment.content.amplitudes[0]).toHaveLength(251); // 0–250 Hz
+    expect(text).toMatch(
+      /^Run-up from 0 to 1,4\d\d rpm, resonance at \d+ rpm$/,
+    );
+    expect(runup.speed_min_rpm).toBe(0);
+    expect(runup.speed_max_rpm).toBeGreaterThan(1460);
+    expect(runup.resonance_rpm).toBeGreaterThan(FN * 60 * 0.97);
+    expect(runup.resonance_rpm).toBeLessThan(FN * 60 * 1.03);
+    // Half-power band around the resonance; with 10% damping about ±10% of the resonance speed
+    const [low, high] = runup.skip_band_rpm;
+    expect(low).toBeLessThan(runup.resonance_rpm);
+    expect(high).toBeGreaterThan(runup.resonance_rpm);
+    expect(low).toBeGreaterThan(runup.resonance_rpm * 0.8);
+    expect(high).toBeLessThan(runup.resonance_rpm * 1.25);
+    // One speed and 1x value per window, one spectrogram column per two windows
+    expect(tracking.order_1x).toHaveLength(runup.frames);
+    expect(spectrogram.levels).toHaveLength(Math.ceil(runup.frames / 2));
+    expect(spectrogram.levels[0]).toHaveLength(126); // 0–250 Hz in 2 Hz steps
+    expect(spectrogram.df).toBe(2);
+    const loudest = Math.max(...spectrogram.levels.flat());
+    expect(loudest).toBeGreaterThan(50); // 1x at the resonance, about 8 mm/s
+  });
+
+  test("a fast run-up of 10 seconds keeps the readings on the ramp and finds the resonance", () => {
+    const output = run(
+      frames("fan-fastrunup", "2026-01-01T00:00:00Z", {
+        seconds: 30,
+        speed: ramp(10),
+        resonance: true,
+        ...imbalance,
+      }),
+      tedge.createContext({}),
+    );
+    const events = output.filter(
+      (m) => m.topic === "te/device/fan-fastrunup///e/vibration_runup",
+    );
+    expect(events).toHaveLength(1);
+    const { runup } = tedge.decodeJsonPayload(events[0].payload);
+    expect(runup.resonance_rpm).toBeGreaterThan(FN * 60 * 0.93);
+    expect(runup.resonance_rpm).toBeLessThan(FN * 60 * 1.07);
+  });
+
+  test("a speed increase above the resonance reports no resonance", () => {
+    // From 1,200 to 1,482 rpm: the 1x amplitude falls with the speed, so its peak is at the start of the
+    // recording, which is not a resonance
+    const output = run(
+      frames("fan-speedup", "2026-01-01T00:00:00Z", {
+        seconds: 45,
+        speed: (t) => (t < 20 ? 20 : t < 25 ? 20 + (t - 20) * 0.94 : F1),
+        resonance: true,
+        ...imbalance,
+      }),
+      tedge.createContext({}),
+    );
+    const events = output.filter(
+      (m) => m.topic === "te/device/fan-speedup///e/vibration_runup",
+    );
+    expect(events).toHaveLength(1);
+    const { text, runup } = tedge.decodeJsonPayload(events[0].payload);
+    expect(runup.resonance_rpm).toBeNull();
+    expect(runup.skip_band_rpm).toBeNull();
+    expect(text).toMatch(/^Run-up from 1,[12]\d\d to 1,4\d\d rpm$/); // no resonance in the text
   });
 
   test("a stopped fan produces nothing", () => {
