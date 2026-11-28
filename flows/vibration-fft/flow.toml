@@ -1,0 +1,16 @@
+[input]
+# Accelerometer frames per device, and the control topic for teach-in requests.
+# The last topic segment is used as the thin-edge.io device name, for example
+# "sensors/vibration/fan-ahu-02" publishes to "te/device/fan-ahu-02///...".
+mqtt.topics = [
+    "sensors/vibration/+",
+    "vibration/control/+",
+]
+
+[[steps]]
+script = "lib/main.js"
+config.blades = "${params.blades}"
+config.bpfo_order = "${params.bpfo_order}"
+config.limit_order_1x = "${params.limit_order_1x}"
+config.snapshot_every = "${params.snapshot_every}"
+config.measure_every = "${params.measure_every}"

@@ -1,0 +1,15 @@
+# Number of fan blades. The flow tracks the blade pass frequency at blades x running speed.
+blades = 8
+
+# Bearing outer race defect frequency as a multiple of running speed (from the bearing data sheet).
+bpfo_order = 3.57
+
+# Alarm limit for the 1x (imbalance) amplitude in mm/s RMS. 0 disables the alarm.
+limit_order_1x = 2.2
+
+# Analysis windows between two spectrum events. A window starts every 0.5 s (4096 Hz, hop 2048),
+# so 1800 windows send one spectrum every 15 minutes.
+snapshot_every = 1800
+
+# Analysis windows between two feature measurements (20 windows = 10 s).
+measure_every = 20
