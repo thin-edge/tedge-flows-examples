@@ -110,6 +110,19 @@ const sig3 = (x: number) => (x === 0 ? 0 : Number(x.toPrecision(3)));
 const fmtInt = (x: number) =>
   String(Math.round(x)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 
+/**
+ * Time of the first sample of a frame in ms: an ISO 8601 string, or a Unix timestamp in seconds or in
+ * milliseconds (numbers below 1e11 count as seconds). A missing or invalid time, or one before 1970,
+ * falls back to the time the message was received, so a bad timestamp cannot break the timing of the stream.
+ */
+export function frameTime(time: unknown, received: Date): number {
+  let t = NaN;
+  if (typeof time === "number") t = time < 1e11 ? time * 1000 : time;
+  else if (typeof time === "string") t = Date.parse(time);
+  // new Date() also rejects numbers outside the range of a date, which toISOString() cannot format
+  return t > 0 && !Number.isNaN(new Date(t).getTime()) ? t : received.getTime();
+}
+
 /** Defaults overridden by numeric values from flow.toml / params.toml */
 export function settings(context: FlowContext): Config {
   const cfg: Config = { ...DEFAULTS };
@@ -228,7 +241,9 @@ export function halfPowerBand(
  * lies within 1.5 Hz of a neighbor or within 1.5 Hz of the midpoint of both neighbors, so readings on a fast
  * ramp (more than 1.5 Hz per window) stay while single spikes go.
  */
-function cleanSpeeds(frames: Frame[]): void {
+export function cleanSpeeds(
+  frames: { speed: number | null; o1: number }[],
+): void {
   const speeds = frames.map((f) => f.speed);
   frames.forEach((f, i) => {
     const s = f.speed;
@@ -622,18 +637,22 @@ export function onMessage(message: Message, context: FlowContext): Message[] {
   const samples = payload?.samples;
   if (!Array.isArray(samples) || samples.length === 0) return [];
   const fs = Number(payload.fs) || 4096;
-  const t0 = payload.time ? Date.parse(payload.time) : message.time.getTime();
-  // A frame that does not continue the previous one (stream paused, sensor reconnected) starts a
-  // new stream: windows must not mix samples from both sides of the gap
-  const expected = s.tStart + (s.pending.length / fs) * 1000;
-  const gap = s.pending.length > 0 && Math.abs(t0 - expected) > 500;
-  if (gap) {
+  const t0 = frameTime(payload.time, message.time);
+  if (Number.isNaN(t0)) return [];
+  // A frame that does not continue the previous one (stream paused, sensor reconnected, sample rate
+  // changed) starts a new stream: windows, averages and recordings must not mix samples from both sides
+  const rateChanged = s.fs !== 0 && fs !== s.fs;
+  const gap =
+    s.pending.length > 0 &&
+    Math.abs(t0 - (s.tStart + (s.pending.length / s.fs) * 1000)) > 500;
+  if (rateChanged || gap) {
     s.speeds = [];
     s.history = [];
     s.capture = null;
+    if (s.teach) s.teach.spectra = [];
     resetAverages(s);
   }
-  if (s.pending.length === 0 || s.fs !== fs || gap) {
+  if (s.pending.length === 0 || rateChanged || gap) {
     s.pending = new Float64Array(0);
     s.tStart = t0;
     s.fs = fs;

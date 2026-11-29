@@ -42,8 +42,8 @@ One message per frame and device on `sensors/vibration/<device>`. The last topic
 ```
 
 - `samples`: acceleration in m/s², in time order. The flow buffers samples across frames; frames of 4096 samples (1 s) work well.
-- `fs`: sample rate in Hz.
-- `time`: time of the first sample. A frame that does not continue the previous one (a gap of more than 0.5 s) starts a new stream.
+- `fs`: sample rate in Hz, 4096 if not given.
+- `time`: time of the first sample, as an ISO 8601 string or a Unix timestamp in seconds or milliseconds. Without a valid time, the flow uses the time the message was received. A frame that does not continue the previous one (a gap of more than 0.5 s, or a different sample rate) starts a new stream.
 
 A teach-in is requested on `vibration/control/<device>`:
 
