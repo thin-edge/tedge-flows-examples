@@ -19,6 +19,15 @@ Fans on variable-speed drives add a second problem: the running speed changes, s
 7. **Run-up recording**: when the fan starts, or when its speed rises faster than 0.3 Hz/s, the flow records the spectra from 0 to 250 Hz, including the 8 s before the trigger, until the speed is stable again. Recordings in which the detected speed rises by less than 2 Hz are discarded. The flow sends the recording as an event: the speed at which the 1x amplitude peaked, reported as a resonance if it lies below 95% of the final speed and the amplitude falls below 1/√2 of the peak on both sides; that half-power band as a suggested skip band for the drive; the speed and 1x amplitude of every window; and a compact spectrogram. For a 30 s run-up the event is about 10 KB and fits in one MQTT message to Cumulocity.
 8. **Teach-in**: a message on the control topic records a baseline spectrum from the next 8 stable windows and sends it as an event.
 
+### Running speed
+
+The flow reads the running speed from the spectrum, so no tachometer is needed. A stopped fan still vibrates: neighboring machines and air flow excite its structure, and its resonance shows as a broad hump that must not count as a running speed. These rules separate the running speed from broad humps and noise. Their thresholds are constants in `src/spectrum.ts` and `src/main.ts`.
+
+- **Narrow peak**: the peak must be at least 5 times higher than the spectrum 4 Hz away on both sides. Near the lower end of the search range, the lower reference moves up to the first bin with a value, at least 3 Hz away.
+- **Above the noise floor**: the peak must be more than 8 times higher than the median of the search range.
+- **Consistent over time**: the flow computes features only when the last 4 speed readings agree within 1 Hz, and starts a run-up recording only after 2 consecutive readings within 2 Hz. In a recording, it discards a reading that is more than 1.5 Hz away from both neighbors and from their midpoint, so readings on a steep ramp stay and single spikes go.
+- **2x stronger than 1x**: misalignment can make the 2x line stronger than the 1x line, so the flow also checks half the frequency of the strongest line. If a narrow line there has more than 30% of its amplitude, the flow takes the lower line as 1x.
+
 ### Input
 
 One message per frame and device on `sensors/vibration/<device>`. The last topic segment becomes the thin-edge.io device name.
