@@ -52,6 +52,17 @@ Flow steps cannot make HTTP requests, so the requests are sent by [poll.sh](./po
 
 Each device polls at a fixed time within the `interval`, derived from the device id and deployment key, so a fleet does not poll at the same time. Failed requests are retried with an exponential backoff (starting at `retry_min`). Operation requests are never retried blindly: a failed operation request is followed by a new dry run.
 
+### Tenants without the deployment service
+
+The flow can be installed on devices of tenants where the deployment service is not available (yet), e.g. in a demo image. The response of the dry run tells the two cases apart:
+
+| Response                                      | Meaning                                                                    | Next check                                                                      |
+| --------------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `404` with `"error":"microservice/Not Found"` | The `deployment-device-proxy` microservice is not subscribed on the tenant | After `service_check_interval` (default `1h`), and when the flow starts         |
+| `404` with `"error":"deployment/notFound"`    | The service exists, but the deployment (e.g. `demo`) was not created yet   | At the next `interval`, so the deployment is picked up soon after it is created |
+
+The result is remembered as `service` (`available` or `unavailable`) and `deploymentFound` in the retained state, so a device on a tenant without the service only checks it once an hour, also after a restart. The check is done again once after each start of the flow (within `startup_delay`), so restarting the mapper (or publishing a reset, see below) picks up a service which was subscribed in the meantime. Neither case is reported as a failed request: a `service_unavailable` or `deployment_not_found` event is published, and a message is logged, only when the state changes.
+
 A dry run which fails with `502 Bad Gateway` (`Error communicating with Cumulocity`) is retried once straight away by `poll.sh`. The local Cumulocity proxy returns this error when the connection to Cumulocity was closed while sending the request ([thin-edge/thin-edge.io#4364](https://github.com/thin-edge/thin-edge.io/issues/4364)), which usually succeeds on the next attempt.
 
 ### Retrying a failed version
@@ -151,7 +162,7 @@ Only string values are sent. For example, with the default params on an arm64 Ra
 | `te/device/main///twin/c8y_DeploymentState_<key>` | `{"deploymentKey","version","assignedAt","state":"ASSIGNED","updatedAt"}` when an operation was requested for a version which is not already assigned. A retry of the assigned version (e.g. after a failure) leaves it unchanged, as does a request whose operation already reached the device (its `device_profile` command was seen before the request returned) |
 | `te/device/main///twin/c8y_Deployment_<key>`      | `{"deploymentKey","priority"}` after the first poll and when the priority changes. The `installedVersion` and `installedAt` (set by c8y-deploy-status once an update succeeds) are kept, and c8y-deploy-status restores them if this copy was older                                                                                                                 |
 | `tedge-flows/c8y-deploy-poll/<key>/request`       | Next request for poll.sh                                                                                                                                                                                                                                                                                                                                            |
-| `tedge-flows/c8y-deploy-poll/<key>/state`         | `{"version","attempts","requestedAt","lastPollAt","lastRequestId","failures","priority"}`                                                                                                                                                                                                                                                                           |
+| `tedge-flows/c8y-deploy-poll/<key>/state`         | `{"version","attempts","requestedAt","lastPollAt","lastRequestId","failures","priority","service","deploymentFound"}`                                                                                                                                                                                                                                               |
 
 The state is kept in retained messages, so it survives restarts.
 
@@ -178,24 +189,26 @@ Example (`te/device/main///e/c8y_DeploymentPoll`):
 }
 ```
 
-| `outcome`             | Example text                                                                                                                                                 |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `not_available`       | No update available for deployment demo: the rollout has not reached this device yet                                                                         |
-| `in_sync`             | The device is up to date with version 13.6 of deployment demo                                                                                                |
-| `in_progress`         | Version 13.6 of deployment demo is already being installed (IN_PROGRESS)                                                                                     |
-| `device_busy`         | Another operation is in progress on the device (firmware_update c8y-mapper-5: executing). No operation is requested for deployment demo until it is finished |
-| `stuck`               | Version 13.6 of deployment demo has not progressed for more than 24h (IN_PROGRESS since 2026-09-24T06:00:00.000Z). Please check the device                   |
-| `new_version`         | Version 13.6 of deployment demo is available (`all` only, always followed by the next event)                                                                 |
-| `operation_requested` | Requested the operation to install version 13.6 of deployment demo (attempt 1 of 3)                                                                          |
-| `completed`           | Version 13.7 of deployment demo was installed successfully                                                                                                   |
-| `failed`              | Installation of version 13.7 of deployment demo failed: firmware_update failed: Download failed. It is requested again at the next poll (attempt 2 of 3)     |
-| `gave_up`             | Version 13.6 of deployment demo failed 3 times. It is not requested again until a new version is available                                                   |
-| `preview`             | Version 13.6 of deployment demo is available for target state latest. No operation is requested for preview target states                                    |
-| `not_created`         | The server did not create an operation for version 13.6 of deployment demo (`server` mode)                                                                   |
-| `request_failed`      | Could not check deployment demo (HTTP 502), retrying in 10m                                                                                                  |
-| `request_error`       | Could not check deployment demo (HTTP 404): the deployment or target state does not exist                                                                    |
-| `request_lost`        | No result was received for the last request of deployment demo. Checking again                                                                               |
-| `reset`               | The attempts of deployment demo were reset (version 13.6). Checking again                                                                                    |
+| `outcome`              | Example text                                                                                                                                                 |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `not_available`        | No update available for deployment demo: the rollout has not reached this device yet                                                                         |
+| `in_sync`              | The device is up to date with version 13.6 of deployment demo                                                                                                |
+| `in_progress`          | Version 13.6 of deployment demo is already being installed (IN_PROGRESS)                                                                                     |
+| `device_busy`          | Another operation is in progress on the device (firmware_update c8y-mapper-5: executing). No operation is requested for deployment demo until it is finished |
+| `stuck`                | Version 13.6 of deployment demo has not progressed for more than 24h (IN_PROGRESS since 2026-09-24T06:00:00.000Z). Please check the device                   |
+| `new_version`          | Version 13.6 of deployment demo is available (`all` only, always followed by the next event)                                                                 |
+| `operation_requested`  | Requested the operation to install version 13.6 of deployment demo (attempt 1 of 3)                                                                          |
+| `completed`            | Version 13.7 of deployment demo was installed successfully                                                                                                   |
+| `failed`               | Installation of version 13.7 of deployment demo failed: firmware_update failed: Download failed. It is requested again at the next poll (attempt 2 of 3)     |
+| `gave_up`              | Version 13.6 of deployment demo failed 3 times. It is not requested again until a new version is available                                                   |
+| `preview`              | Version 13.6 of deployment demo is available for target state latest. No operation is requested for preview target states                                    |
+| `not_created`          | The server did not create an operation for version 13.6 of deployment demo (`server` mode)                                                                   |
+| `request_failed`       | Could not check deployment demo (HTTP 502), retrying in 10m                                                                                                  |
+| `service_unavailable`  | The deployment service (deployment-device-proxy) is not available on this tenant. Checking again every 1h, or when the flow is restarted                     |
+| `deployment_not_found` | The deployment demo does not exist on the tenant yet. Checking again every 30s                                                                               |
+| `request_error`        | Could not check deployment demo (HTTP 404): the deployment or target state does not exist                                                                    |
+| `request_lost`         | No result was received for the last request of deployment demo. Checking again                                                                               |
+| `reset`                | The attempts of deployment demo were reset (version 13.6). Checking again                                                                                    |
 
 The result of a deployment (`completed` or `failed`) is reported when c8y-deploy-status publishes `SUCCESS` or `FAILURE` in `c8y_DeploymentState_<key>`, also for deployments which were not requested by this flow. The reason of a failure is taken from the failed `device_profile` command. Each result is reported once, and results from before the flow started are not reported again (e.g. after a restart). With `changes`, the first `in_sync` after a `completed` event is not reported.
 
@@ -231,6 +244,7 @@ See [params.toml.template](./params.toml.template).
 | `retry_min`               | `1m`                                                                        | First retry delay after a failed request                                                                                     |
 | `max_attempts`            | `3`                                                                         | Maximum number of operation requests for the same version                                                                    |
 | `assigned_timeout`        | `15m`                                                                       | Time after which an `ASSIGNED` deployment without progress counts as a failed attempt                                        |
+| `service_check_interval`  | `1h`                                                                        | How often to check again whether the deployment service exists, after it was not found (never more often than `interval`)    |
 | `busy_operations`         | `["device_profile", "firmware_update", "software_update", "config_update"]` | Operations which block a new deployment while they are in progress                                                           |
 | `in_progress_timeout`     |                                                                             | Report a deployment or operation without a status change for this long (e.g. `24h`). Warning only                            |
 | `operation_request`       | `client`                                                                    | `client`: dry run first. `server`: always request the operation and let the server decide                                    |
@@ -364,6 +378,14 @@ c8y api --raw POST /service/dtm/definitions/properties --template '{
         "pattern": "^[0-9]+(\\.[0-9]+)?(ms|s|m|h|d)?$",
         "order": 14
       },
+      "service_check_interval": {
+        "type": "string",
+        "default": "1h",
+        "title": "Service Check Interval",
+        "description": "How often to check again whether the deployment service exists, after it was not found on the tenant. Never more often than the poll interval",
+        "pattern": "^[0-9]+(\\.[0-9]+)?(ms|s|m|h|d)?$",
+        "order": 15
+      },
       "busy_operations": {
         "type": "array",
         "default": [
@@ -378,7 +400,7 @@ c8y api --raw POST /service/dtm/definitions/properties --template '{
           "type": "string"
         },
         "uniqueItems": true,
-        "order": 15
+        "order": 16
       },
       "in_progress_timeout": {
         "type": "string",
@@ -386,7 +408,7 @@ c8y api --raw POST /service/dtm/definitions/properties --template '{
         "title": "In Progress Timeout",
         "description": "Report a deployment or operation which has not changed its status for this long, e.g. 24h. Warning only. Leave empty to disable",
         "pattern": "^([0-9]+(\\.[0-9]+)?(ms|s|m|h|d)?)?$",
-        "order": 16
+        "order": 17
       },
       "operation_request": {
         "type": "string",
@@ -397,21 +419,21 @@ c8y api --raw POST /service/dtm/definitions/properties --template '{
         "default": "client",
         "title": "Operation Request Mode",
         "description": "client: check for a new version first, then request the operation. server: always request the operation and let the server decide (requires server support)",
-        "order": 17
+        "order": 18
       },
       "server_query": {
         "type": "string",
         "default": "",
         "title": "Server Query Parameters",
         "description": "Additional query parameters used in server mode",
-        "order": 18
+        "order": 19
       },
       "allow_preview": {
         "type": "boolean",
         "default": false,
         "title": "Allow Preview",
         "description": "Allow requesting operations for target states other than active",
-        "order": 19
+        "order": 20
       },
       "events": {
         "type": "string",
@@ -423,28 +445,28 @@ c8y api --raw POST /service/dtm/definitions/properties --template '{
         "default": "changes",
         "title": "Events",
         "description": "Publish c8y_DeploymentPoll events describing what the flow does. changes: only when the outcome changes. all: on every poll",
-        "order": 20
+        "order": 21
       },
       "state_dir": {
         "type": "string",
         "default": "/tmp/c8y-deploy-poll",
         "title": "State Directory",
         "description": "Directory where poll.sh remembers the last executed request",
-        "order": 21
+        "order": 22
       },
       "topic_root": {
         "type": "string",
         "default": "te",
         "title": "Topic Root",
         "description": "thin-edge.io MQTT topic root",
-        "order": 22
+        "order": 23
       },
       "debug": {
         "type": "boolean",
         "default": false,
         "title": "Debug",
         "description": "Log each evaluation and scheduled request",
-        "order": 23
+        "order": 24
       }
     },
     "required": [

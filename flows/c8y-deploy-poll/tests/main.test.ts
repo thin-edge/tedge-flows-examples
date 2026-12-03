@@ -3092,3 +3092,198 @@ describe("request line parsing without slow regular expressions", () => {
     expect(Date.now() - started).toBeLessThan(1000);
   });
 });
+
+describe("deployment service availability", () => {
+  // Errors printed by tedge http (newlines are replaced by poll.sh)
+  const SERVICE_MISSING =
+    'Error: failed to POST https://tedge:8001/c8y/service/deployment-device-proxy/deployments/demo/targetstates/active/evaluate  Caused by:     HTTP client error: 404 Not Found     {"error":"microservice/Not Found","message":"Microservice deployment-device-proxy not found.","info":"https://cumulocity.com/api/core/"}';
+  const DEPLOYMENT_MISSING =
+    'Error: failed to POST https://tedge:8001/c8y/service/deployment-device-proxy/deployments/demo/targetstates/active/evaluate  Caused by:     HTTP client error: 404 Not Found     {"error":"deployment/notFound","message":"No deployment with key \\"demo\\""}';
+  const eventTopic = "te/device/main///e/c8y_DeploymentPoll";
+  // Short poll interval, as used by the demo defaults
+  const demoConfig: flow.Config = {
+    ...baseConfig,
+    interval: "30s",
+    startup_delay: "10s",
+    retry_min: "1m",
+    events: "changes",
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  function started(config: flow.Config = demoConfig): flow.FlowContext {
+    const context = tedge.createContext(config) as flow.FlowContext;
+    flow.onStartup(t0, context);
+    return context;
+  }
+
+  function answer(
+    context: flow.FlowContext,
+    id: string,
+    time: Date,
+    error?: string,
+    response: object = { available: false, reason: "threshold.exceeded" },
+  ): tedge.Message[] {
+    return flow.onMessage(
+      msg(topics.response, result(id, response, error), time),
+      context,
+    );
+  }
+
+  function stateOf(out: tedge.Message[]): flow.PollState {
+    const m = find(out, topics.state);
+    expect(m).toBeDefined();
+    return tedge.decodeJsonPayload(m!.payload) as flow.PollState;
+  }
+
+  function eventOf(out: tedge.Message[]): any {
+    const m = find(out, eventTopic);
+    return m ? tedge.decodeJsonPayload(m.payload) : undefined;
+  }
+
+  test.each([
+    [SERVICE_MISSING, "microservice/Not Found", true, false],
+    [DEPLOYMENT_MISSING, "deployment/notFound", false, true],
+    ["Caused by: HTTP client error: 404 Not Found {}", undefined, false, false],
+    ["Caused by: HTTP server error: 502 Bad Gateway", undefined, false, false],
+  ])("classify %#", (error, code, serviceMissing, deploymentMissing) => {
+    const evaluation = flow.parseEvaluation(
+      JSON.stringify({ id: "1", ok: false, error }),
+    )!;
+    expect(evaluation.code).toBe(code);
+    expect(flow.isServiceMissing(evaluation)).toBe(serviceMissing);
+    expect(flow.isDeploymentMissing(evaluation)).toBe(deploymentMissing);
+  });
+
+  test("service check interval defaults to 1h", () => {
+    expect(flow.getSettings({}).serviceCheckInterval).toBe(1 * HOUR);
+    expect(
+      flow.getSettings({ service_check_interval: "6h" }).serviceCheckInterval,
+    ).toBe(6 * HOUR);
+  });
+
+  test("a missing service is checked again after the service check interval", () => {
+    const context = started();
+    const dry = requestOf(flow.onInterval(at(10 * SEC), context));
+    const out = answer(context, dry.id, at(1 * MIN), SERVICE_MISSING);
+
+    const next = requestOf(out);
+    expect(next.path).toBe(PATH);
+    expect(next.due * 1000).toBeGreaterThan(
+      at(1 * MIN + 1 * HOUR - 30 * SEC).getTime(),
+    );
+    expect(next.due * 1000).toBeLessThanOrEqual(
+      at(1 * MIN + 1 * HOUR).getTime(),
+    );
+
+    expect(stateOf(out)).toMatchObject({
+      service: "unavailable",
+      deploymentFound: false,
+      failures: 0,
+    });
+    expect(eventOf(out)).toMatchObject({
+      outcome: "service_unavailable",
+      text: "The deployment service (deployment-device-proxy) is not available on this tenant. Checking again every 1h, or when the flow is restarted",
+    });
+    expect(console.error).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalledTimes(1);
+
+    // Still missing: no new event or log
+    const again = answer(context, next.id, at(2 * HOUR), SERVICE_MISSING);
+    expect(eventOf(again)).toBeUndefined();
+    expect(console.warn).toHaveBeenCalledTimes(1);
+    expect(requestOf(again).due * 1000).toBeGreaterThan(
+      at(2 * HOUR + 59 * MIN).getTime(),
+    );
+  });
+
+  test("the service check is never more often than the poll interval", () => {
+    const context = started({ ...demoConfig, interval: "24h" });
+    const dry = requestOf(flow.onInterval(at(10 * SEC), context));
+    const next = requestOf(
+      answer(context, dry.id, at(1 * MIN), SERVICE_MISSING),
+    );
+    const settings = flow.getSettings({ ...demoConfig, interval: "24h" });
+    expect(next.due).toBe(
+      Math.floor(flow.nextSlot(at(1 * MIN).getTime(), settings) / 1000),
+    );
+  });
+
+  test("a missing deployment is polled at the regular interval", () => {
+    const context = started();
+    const dry = requestOf(flow.onInterval(at(10 * SEC), context));
+    const out = answer(context, dry.id, at(1 * MIN), DEPLOYMENT_MISSING);
+
+    const next = requestOf(out);
+    expect(next.due * 1000).toBeLessThanOrEqual(
+      at(1 * MIN + 30 * SEC).getTime(),
+    );
+    expect(stateOf(out)).toMatchObject({
+      service: "available",
+      deploymentFound: false,
+      failures: 0,
+    });
+    expect(eventOf(out)).toMatchObject({
+      outcome: "deployment_not_found",
+      text: "The deployment demo does not exist on the tenant yet. Checking again every 30s",
+    });
+    // no membership until the deployment exists
+    expect(find(out, topics.membership)).toBeUndefined();
+    expect(console.error).not.toHaveBeenCalled();
+
+    // The deployment was created
+    const created = answer(context, next.id, at(2 * MIN), undefined, {
+      available: false,
+      reason: "threshold.exceeded",
+      priority: 10,
+    });
+    expect(stateOf(created)).toMatchObject({
+      service: "available",
+      deploymentFound: true,
+    });
+    expect(eventOf(created)).toMatchObject({ outcome: "not_available" });
+    expect(find(created, topics.membership)).toBeDefined();
+  });
+
+  test("the service is checked again after a restart", () => {
+    const context = started();
+    const due = Math.floor(at(1 * HOUR).getTime() / 1000);
+    flow.onMessage(
+      msg(topics.state, { service: "unavailable", lastRequestId: "old-1" }),
+      context,
+    );
+    flow.onMessage(msg(topics.request, `${due} 0 old-2 ${PATH} {}`), context);
+
+    const spec = requestOf(flow.onInterval(at(10 * SEC), context));
+    expect(spec.id).not.toBe("old-2");
+    expect(spec.path).toBe(PATH);
+    expect(spec.due * 1000).toBeLessThan(at(20 * SEC).getTime());
+
+    // Only once
+    expect(flow.onInterval(at(20 * SEC), context)).toEqual([]);
+  });
+
+  test("a known service keeps the pending request after a restart", () => {
+    const context = started();
+    const due = Math.floor(at(1 * HOUR).getTime() / 1000);
+    flow.onMessage(msg(topics.state, { service: "available" }), context);
+    flow.onMessage(msg(topics.request, `${due} 0 old-2 ${PATH} {}`), context);
+    expect(flow.onInterval(at(10 * SEC), context)).toEqual([]);
+  });
+
+  test("the service appears", () => {
+    const context = started();
+    const dry = requestOf(flow.onInterval(at(10 * SEC), context));
+    const next = requestOf(
+      answer(context, dry.id, at(1 * MIN), SERVICE_MISSING),
+    );
+    const out = answer(context, next.id, at(1 * HOUR), DEPLOYMENT_MISSING);
+    expect(stateOf(out)).toMatchObject({ service: "available" });
+    expect(console.log).toHaveBeenCalledWith(
+      "The deployment service (deployment-device-proxy) is available",
+    );
+    expect(eventOf(out)).toMatchObject({ outcome: "deployment_not_found" });
+  });
+});
