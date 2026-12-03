@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/thin-edge/tedge-flows-examples/compare/c8y-deploy-poll-v0.6.1...c8y-deploy-poll-v0.7.0) (2026-12-03)
+
+
+### Features
+
+* **c8y-deploy-poll:** only check occasionally for a missing deployment service ([#147](https://github.com/thin-edge/tedge-flows-examples/issues/147)) ([73ba8f0](https://github.com/thin-edge/tedge-flows-examples/commit/73ba8f0882c638b3143f10a2a32578a168c7c32e))
+
 ## [0.6.1](https://github.com/thin-edge/tedge-flows-examples/compare/c8y-deploy-poll-v0.6.0...c8y-deploy-poll-v0.6.1) (2026-11-05)
 
 
