@@ -29,6 +29,9 @@ export interface Config {
   max_attempts?: number | string;
   // Time after which an ASSIGNED deployment without progress is considered failed
   assigned_timeout?: number | string;
+  // How often to check again whether the deployment service exists, after it
+  // was not found on the tenant (never more often than interval)
+  service_check_interval?: number | string;
   // Report a deployment or operation without any status change for this long
   // (warning only, nothing is requested). Empty: disabled
   in_progress_timeout?: number | string;
@@ -57,6 +60,7 @@ export const BASE_PATH = "/c8y/service/deployment-device-proxy/deployments";
 export const TOPIC_PREFIX = "tedge-flows/c8y-deploy-poll";
 export const EVENT_TYPE = "c8y_DeploymentPoll";
 export const FLOW_NAME = "c8y-deploy-poll";
+export const SERVICE_NAME = "deployment-device-proxy";
 
 const KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const IN_FLIGHT_STATES = ["ASSIGNED", "PENDING", "CONFIRMED", "IN_PROGRESS"];
@@ -93,6 +97,8 @@ export interface Evaluation {
   ok: boolean;
   // HTTP status code of a failed request, if known
   status?: number;
+  // Cumulocity error code of a failed request, e.g. "microservice/Not Found"
+  code?: string;
   error?: string;
   available?: boolean;
   version?: string;
@@ -133,6 +139,12 @@ export interface PollState {
   lastEvent?: string;
   // Last reported deployment result: "<version>|<state>|<updatedAt>"
   reportedResult?: string;
+  // Whether the deployment service exists on the tenant (unknown until the
+  // first response). While it is "unavailable", it is only checked every
+  // service_check_interval, and once after each start of the flow
+  service?: "available" | "unavailable";
+  // Whether the deployment exists (false until it is created on the tenant)
+  deploymentFound?: boolean;
 }
 
 export type EventMode = "off" | "changes" | "all";
@@ -155,6 +167,7 @@ export interface Settings {
   retryMin: number; // ms
   maxAttempts: number;
   assignedTimeout: number; // ms
+  serviceCheckInterval: number; // ms
   inProgressTimeout: number; // ms, 0 = disabled
   busyOperations: string[];
   mode: "client" | "server";
@@ -262,6 +275,10 @@ export function getSettings(config: Config = {}): Settings {
     retryMin: parseDuration(config.retry_min, 300_000),
     maxAttempts: parseInteger(config.max_attempts) ?? 3,
     assignedTimeout: parseDuration(config.assigned_timeout, 3_600_000),
+    serviceCheckInterval: parseDuration(
+      config.service_check_interval,
+      3_600_000,
+    ),
     inProgressTimeout: parseDuration(config.in_progress_timeout, 0),
     busyOperations: parseList(config.busy_operations, DEFAULT_BUSY_OPERATIONS),
     mode,
@@ -677,6 +694,7 @@ export function parseEvaluation(line: string): Evaluation | undefined {
       id: result.id,
       ok: false,
       status: match ? parseInt(match[1], 10) : undefined,
+      code: errorCode(error),
       error,
     };
   }
@@ -710,6 +728,51 @@ export function parseEvaluation(line: string): Evaluation | undefined {
         ? response.operationCreated
         : undefined,
   };
+}
+
+/**
+ * Cumulocity error code from the JSON body of an error response, e.g.
+ * {"error":"microservice/Not Found","message":"Microservice ... not found."}
+ */
+export function errorCode(error: string): string | undefined {
+  const match = error.match(/"error"\s*:\s*"([^"\\]{1,100})"/);
+  return match ? match[1] : undefined;
+}
+
+/**
+ * The deployment service (microservice) is not subscribed on the tenant. A
+ * missing deployment is reported by the service itself ("deployment/notFound")
+ */
+export function isServiceMissing(evaluation: Evaluation): boolean {
+  return (
+    !evaluation.ok &&
+    evaluation.status === 404 &&
+    (evaluation.code ?? "").toLowerCase().startsWith("microservice/")
+  );
+}
+
+export function isDeploymentMissing(evaluation: Evaluation): boolean {
+  return (
+    !evaluation.ok &&
+    evaluation.status === 404 &&
+    evaluation.code === "deployment/notFound"
+  );
+}
+
+/**
+ * Whether the deployment service answered the request, or undefined if this is
+ * not known (e.g. a connection error)
+ */
+export function serviceStatus(
+  evaluation: Evaluation,
+): PollState["service"] | undefined {
+  if (isServiceMissing(evaluation)) {
+    return "unavailable";
+  }
+  if (evaluation.ok || isDeploymentMissing(evaluation)) {
+    return "available";
+  }
+  return undefined;
 }
 
 /**
@@ -987,6 +1050,8 @@ export type ScheduleOutcome =
   | "stuck"
   | "preview"
   | "not_created"
+  | "service_unavailable"
+  | "deployment_not_found"
   | "request_error";
 
 export type Decision =
@@ -1040,6 +1105,20 @@ export function decide(
   now: number,
 ): Decision {
   if (!evaluation.ok) {
+    if (isServiceMissing(evaluation)) {
+      return {
+        action: "schedule",
+        outcome: "service_unavailable",
+        reason: `service ${SERVICE_NAME} not found`,
+      };
+    }
+    if (isDeploymentMissing(evaluation)) {
+      return {
+        action: "schedule",
+        outcome: "deployment_not_found",
+        reason: `deployment ${settings.key} not found`,
+      };
+    }
     if (!isRetryable(evaluation)) {
       return {
         action: "schedule",
@@ -1403,6 +1482,16 @@ export function describeEvent(
         `The server did not create an operation for version ${version} of ${deployment}`,
         { version },
       );
+    case "service_unavailable":
+      return event(
+        "service_unavailable",
+        `The deployment service (${SERVICE_NAME}) is not available on this tenant. Checking again every ${formatDuration(serviceCheckDelay(settings))}, or when the flow is restarted`,
+      );
+    case "deployment_not_found":
+      return event(
+        "deployment_not_found",
+        `The ${deployment} does not exist on the tenant yet. Checking again every ${formatDuration(settings.interval)}`,
+      );
     case "request_error":
     default:
       return event(
@@ -1551,6 +1640,8 @@ export function eventMessage(
 
 interface Cache {
   startedAt?: number;
+  // The service check after the start of the flow was done
+  startupChecked?: boolean;
   request?: RequestSpec;
   requestSeen?: boolean;
   poll?: PollState;
@@ -1732,6 +1823,34 @@ function reconcile(
     return messages;
   }
 
+  // The deployment service was not found before the flow (re)started: check
+  // again now instead of waiting for service_check_interval, e.g. after the
+  // service was subscribed and the mapper restarted
+  if (!cache.startupChecked) {
+    cache.startupChecked = true;
+    const pending = !answered && now < request.due * 1000;
+    const due = startupDue(now, settings);
+    if (
+      poll.service === "unavailable" &&
+      (answered || pending) &&
+      phaseOf(request.path, settings) !== "create" &&
+      request.due * 1000 > due
+    ) {
+      if (settings.debug) {
+        console.log("Checking the deployment service after startup");
+      }
+      const phase = regularPhase(cache, settings, now);
+      return [
+        publishRequest(
+          cache,
+          newRequest(cache, settings, context, phase, due, now),
+          settings,
+          time,
+        ),
+      ];
+    }
+  }
+
   // Update a pending request if the config or the busy state changed. Only
   // before it is due, as poll.sh might already be executing it
   if (!answered && now < request.due * 1000) {
@@ -1752,6 +1871,55 @@ function reconcile(
     }
   }
   return [];
+}
+
+/**
+ * Next check of a deployment service which was not found: not more often than
+ * the poll interval, at the fixed offset of the device within it
+ */
+export function serviceCheckDue(now: number, settings: Settings): number {
+  return nextSlot(
+    now + serviceCheckDelay(settings) - settings.interval,
+    settings,
+  );
+}
+
+export function serviceCheckDelay(settings: Settings): number {
+  return Math.max(settings.serviceCheckInterval, settings.interval);
+}
+
+/**
+ * Log when the deployment service or the deployment appears or disappears, but
+ * not on every poll
+ */
+function logServiceChange(
+  previous: PollState,
+  service: "available" | "unavailable",
+  evaluation: Evaluation,
+  settings: Settings,
+): void {
+  if (service === "unavailable") {
+    if (previous.service !== "unavailable") {
+      console.warn(
+        `The deployment service (${SERVICE_NAME}) is not available on this tenant. Checking again every ${formatDuration(serviceCheckDelay(settings))}`,
+      );
+    }
+    return;
+  }
+  if (previous.service === "unavailable") {
+    console.log(`The deployment service (${SERVICE_NAME}) is available`);
+  }
+  const found = evaluation.ok;
+  if (
+    !found &&
+    (previous.deploymentFound !== false || previous.service !== "available")
+  ) {
+    console.log(
+      `Deployment ${settings.key} does not exist yet. Checking again every ${formatDuration(settings.interval)}`,
+    );
+  } else if (found && previous.deploymentFound === false) {
+    console.log(`Deployment ${settings.key} was found`);
+  }
 }
 
 function handleResult(
@@ -1789,9 +1957,17 @@ function handleResult(
     );
   }
 
-  if (evaluation.ok) {
+  // A missing service or deployment is an answer too, so it does not count as
+  // a failed request (which would be retried sooner)
+  const service = serviceStatus(evaluation);
+  if (service !== undefined) {
+    logServiceChange(cache.poll ?? {}, service, evaluation, settings);
+    poll.service = service;
+    poll.deploymentFound = evaluation.ok;
     poll.lastPollAt = time.toISOString();
     poll.failures = 0;
+  }
+  if (evaluation.ok) {
     if (evaluation.priority !== undefined) {
       poll.priority = evaluation.priority;
     }
@@ -1891,7 +2067,7 @@ function handleResult(
 
     case "schedule":
     default:
-      if (!evaluation.ok) {
+      if (!evaluation.ok && service === undefined) {
         console.error("Deployment evaluation failed", {
           reason: decision.reason,
         });
@@ -1901,7 +2077,9 @@ function handleResult(
         settings,
         context,
         regular,
-        nextSlot(now, settings),
+        service === "unavailable"
+          ? serviceCheckDue(now, settings)
+          : nextSlot(now, settings),
         now,
       );
       break;

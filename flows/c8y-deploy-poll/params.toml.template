@@ -53,6 +53,11 @@ max_attempts = 3
 # Time after which an ASSIGNED deployment without any progress is requested again
 assigned_timeout = "15m"
 
+# How often to check again whether the deployment service exists, after it was not
+# found on the tenant (never more often than interval). It is also checked when
+# the flow starts, e.g. after a restart of the mapper
+service_check_interval = "1h"
+
 # Operations of the main device which block a new deployment while they are in
 # progress (e.g. a deployment started manually from Cumulocity)
 busy_operations = ["device_profile", "firmware_update", "software_update", "config_update"]
