@@ -58,6 +58,9 @@
     },
     "flows/c8y-deploy-poll": {
       "component": "c8y-deploy-poll"
+    },
+    "flows/vibration-fft": {
+      "component": "vibration-fft"
     }
   }
 }

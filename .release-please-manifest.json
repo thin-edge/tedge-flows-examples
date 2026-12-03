@@ -17,5 +17,6 @@
   "flows/tedge-compat": "0.1.0",
   "flows/c8y-deploy-operation": "0.3.0",
   "flows/c8y-deploy-status": "0.3.1",
-  "flows/c8y-deploy-poll": "0.6.1"
+  "flows/c8y-deploy-poll": "0.6.1",
+  "flows/vibration-fft": "0.0.1"
 }
